@@ -24,7 +24,7 @@ import { Question } from "@/question"
 import { errorMessage } from "@/util/error"
 import { ToolGate, FAIL_CASCADE_MESSAGE } from "@/tool/gate"
 import { ResultRef } from "@/tool/settlement"
-import { isRecoverableError } from "@/tool/recoverable"
+import { isRecoverableError, RecoverableError } from "@/tool/recoverable"
 import { getToolResultAttachments, getToolResultMetadata } from "@/tool/result-error"
 import { Log } from "@/util"
 import { isRecord } from "@/util/record"
@@ -306,11 +306,11 @@ export const layer: Layer.Layer<
         yield* Scope.close(toolScope, Exit.void)
       })
       const localTools = new Set<string>()
-      const ready = new Map<string, Deferred.Deferred<void>>()
+      const ready = new Map<string, Deferred.Deferred<boolean>>()
       const toolReady = (callID: string) => {
         let value = ready.get(callID)
         if (!value) {
-          value = Deferred.makeUnsafe<void>()
+          value = Deferred.makeUnsafe<boolean>()
           ready.set(callID, value)
         }
         return value
@@ -521,8 +521,14 @@ export const layer: Layer.Layer<
       const executeTool: Handle["executeTool"] = (tool, callID, body, options) => Effect.gen(function* () {
         if (toolsClosed || options?.signal?.aborted) return yield* Effect.fail(new Error("Tool execution is closed"))
         const execution = Effect.gen(function* () {
-          yield* Deferred.await(toolReady(callID))
-          return yield* toolGate.run(options?.gateTool ?? tool, callID, Effect.gen(function* () {
+          const validInput = yield* Deferred.await(toolReady(callID))
+          const gateTool = validInput ? (options?.gateTool ?? tool) : "invalid"
+          return yield* toolGate.run(gateTool, callID, Effect.gen(function* () {
+            if (!validInput) {
+              const error = new RecoverableError(`Invalid arguments for the ${tool} tool: expected a JSON object.`)
+              yield* failToolCall(callID, error)
+              return yield* Effect.fail(error)
+            }
             const call = ctx.toolcalls[callID]
             if (!call) return yield* Effect.fail(new Error("Tool call is not registered"))
             yield* session.mutateToolPart(call, (part) => {
@@ -662,6 +668,8 @@ export const layer: Layer.Layer<
             // A tool call may already have caused an external side effect before
             // the provider stream fails. Replaying the whole model step is unsafe.
             ctx.retrySafe = false
+            // Persist only records. The placeholder must never be executed as an empty argument list.
+            const args = isRecord(value.input) ? value.input : undefined
             yield* updateToolCall(value.toolCallId, (match) => ({
               ...match,
               tool: value.toolName,
@@ -669,14 +677,15 @@ export const layer: Layer.Layer<
                 !match.metadata?.providerExecuted && !value.providerExecuted ? "not-started" : undefined),
               state: match.state.status !== "pending" ? match.state : {
                 status: "running",
-                input: value.input,
+                input: args ?? {},
                 time: { start: Date.now() },
               },
               metadata: match.metadata?.providerExecuted || value.providerExecuted
                 ? { ...value.providerMetadata, providerExecuted: true }
                 : value.providerMetadata,
             }))
-            yield* Deferred.succeed(toolReady(value.toolCallId), undefined)
+            yield* Deferred.succeed(toolReady(value.toolCallId), args != null)
+            if (!args) return
 
             const parts = MessageV2.parts(ctx.assistantMessage.id)
             const recentParts = parts.slice(-DOOM_LOOP_THRESHOLD)

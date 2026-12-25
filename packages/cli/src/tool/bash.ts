@@ -1,6 +1,7 @@
 import z from "zod"
 import { childProcessEnv } from "@/util/child-process-env"
 import os from "os"
+import { ProcessSignalError } from "@/effect/cross-spawn-spawner"
 import { createWriteStream, existsSync, realpathSync } from "node:fs"
 import * as Tool from "./tool"
 import path from "path"
@@ -392,6 +393,55 @@ const askDelete = Effect.fn("BashTool.askDelete")(function* (ctx: Tool.Context, 
   })
 })
 
+function pipelineCommand(command: string, name: string, root: Node) {
+  if ((name !== "bash" && name !== "zsh") || !command.includes("|")) return command
+  const pipelines = root.descendantsOfType("pipeline")
+  if (!pipelines.length) return command
+
+  // Keep explicit status inspection intact. Never edit a partially parsed script.
+  const prefix = "set -o pipefail\n"
+  if (root.hasError || /\$\{?(?:PIPESTATUS|pipestatus)\b/.test(command)) return prefix + command
+  if (
+    command.includes("pipefail") &&
+    commands(root).some((node) => /^(?:set|setopt|unsetopt)\s.*\bpipefail\b/.test(node.text))
+  ) return command
+
+  // Filter expected statuses in the producing stage, before the shell evaluates
+  // && / ||. Masking the whole pipeline would also hide unrelated failures.
+  const edits: { at: number; text: string }[] = []
+  const seen = new Set<number>()
+  function stages(node: Node | null): Node[] {
+    if (!node || node.type === "comment") return []
+    // A redirect can group earlier stages or a leading "cd ... &&" into its body.
+    if (node.type === "redirected_statement") return stages(node.childForFieldName("body"))
+    if (node.type === "list") return stages(node.lastNamedChild)
+    if (node.type !== "pipeline") return [node]
+    seen.add(node.id)
+    return node.namedChildren.flatMap(stages)
+  }
+  for (const pipeline of pipelines) {
+    if (!pipeline || seen.has(pipeline.id)) continue
+    let beforeHead = false
+    const chain = stages(pipeline)
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const stage = chain[i]
+      if (stage.type !== "command" && stage.type !== "subshell") continue
+      const tool = stage.childForFieldName("name")?.text.split("/").pop()
+      const codes: number[] = []
+      if (beforeHead) codes.push(141)
+      if (tool === "grep" && i < chain.length - 1) codes.push(1)
+      if (tool === "head") beforeHead = true
+      if (!codes.length) continue
+      edits.push({ at: stage.startIndex, text: "{ " })
+      edits.push({ at: stage.endIndex, text: ` || case $? in ${codes.join("|")}) : ;; *) exit $? ;; esac; }` })
+    }
+  }
+  for (const edit of edits.sort((a, b) => b.at - a.at)) {
+    command = command.slice(0, edit.at) + edit.text + command.slice(edit.at)
+  }
+  return prefix + command
+}
+
 function cmd(shell: string, name: string, command: string, cwd: string, env: NodeJS.ProcessEnv) {
   if (process.platform === "win32" && PS.has(name)) {
     const prefixed = `${Shell.POWERSHELL_UTF8_PREFIX}${command}`
@@ -644,6 +694,7 @@ export const BashTool = Tool.define(
         shell: string
         name: string
         command: string
+        root: Node
         cwd: string
         env: NodeJS.ProcessEnv
         timeout: number
@@ -665,6 +716,7 @@ export const BashTool = Tool.define(
       let cut = false
       let expired = false
       let aborted = false
+      let signal: NodeJS.Signals | undefined
 
       yield* ctx.metadata({
         metadata: {
@@ -675,7 +727,8 @@ export const BashTool = Tool.define(
 
       const code: number | null = yield* Effect.scoped(
         Effect.gen(function* () {
-          const handle = yield* spawner.spawn(cmd(input.shell, input.name, input.command, input.cwd, input.env))
+          const command = pipelineCommand(input.command, input.name, input.root)
+          const handle = yield* spawner.spawn(cmd(input.shell, input.name, command, input.cwd, input.env))
 
           const output = yield* Effect.forkScoped(
             Stream.runForEach(Stream.decodeText(handle.all), (chunk) => {
@@ -739,8 +792,18 @@ export const BashTool = Tool.define(
 
           const timeout = Effect.sleep(`${input.timeout + 100} millis`)
 
-          const exit = yield* Effect.raceAll([
-            handle.exitCode.pipe(Effect.map((code) => ({ kind: "exit" as const, code }))),
+          // A failed exitCode must settle the race before the timeout can mask it.
+          const exit = yield* Effect.raceAllFirst([
+            handle.exitCode.pipe(
+              Effect.map((code) => ({ kind: "exit" as const, code })),
+              Effect.catch((error) => {
+                const cause = error.cause
+                if (!(cause instanceof ProcessSignalError)) return Effect.fail(error)
+                const number = os.constants.signals[cause.signal]
+                if (number == null) return Effect.fail(error)
+                return Effect.succeed({ kind: "signal" as const, code: 128 + number, signal: cause.signal })
+              }),
+            ),
             abort.pipe(Effect.map(() => ({ kind: "abort" as const, code: null }))),
             timeout.pipe(Effect.map(() => ({ kind: "timeout" as const, code: null }))),
           ])
@@ -754,8 +817,9 @@ export const BashTool = Tool.define(
             yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.orDie)
           }
 
-          if (exit.kind === "exit") yield* Fiber.join(output)
-          return exit.kind === "exit" ? exit.code : null
+          if (exit.kind === "signal") signal = exit.signal
+          if (exit.kind === "exit" || exit.kind === "signal") yield* Fiber.join(output)
+          return exit.code
         }),
       ).pipe(Effect.orDie)
 
@@ -765,6 +829,7 @@ export const BashTool = Tool.define(
           `bash tool terminated command after exceeding timeout ${input.timeout} ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds.`,
         )
       }
+      if (signal) meta.push(`Command terminated by signal ${signal}`)
       if (aborted) meta.push("User aborted the command")
       const raw = list.map((item) => item.text).join("")
       const end = tail(raw, bytes)
@@ -850,6 +915,7 @@ export const BashTool = Tool.define(
       const metadata = {
         output: last || preview(output),
         exit: code,
+        ...(signal ? { signal } : {}),
         ...(emptyOutput ? { emptyOutput: true } : {}),
         description: input.description,
         truncated: cut,
@@ -915,6 +981,7 @@ export const BashTool = Tool.define(
                   shell,
                   name,
                   command: params.command,
+                  root,
                   cwd,
                   env: yield* shellEnv(ctx, cwd),
                   timeout,
