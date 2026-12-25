@@ -1093,6 +1093,17 @@ export async function hydrateMedia(input: WithParts[], stripMedia?: boolean): Pr
   return output
 }
 
+// Format only the model observation. Keep the stored output and CLI events intact.
+function toolObservation(tool: string, text: string, metadata?: Record<string, unknown>) {
+  if (tool !== "bash" || typeof metadata?.exit !== "number") return text
+  const body = metadata.emptyOutput === true && text === "(no output)" ? "" : text
+  const timeout =
+    metadata.timedOut === true && typeof metadata.timeoutMs === "number"
+      ? `, 'reason': 'pod_timeout', 'timeout': ${metadata.timeoutMs / 1000}`
+      : ""
+  return `${body}\n\nTool metadata: {'returncode': ${metadata.exit}${timeout}}`
+}
+
 export const toModelMessagesEffect = Effect.fnUntraced(function* (
   input: WithParts[],
   model: Provider.Model,
@@ -1338,7 +1349,9 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         if (part.type === "tool") {
           toolNames.add(part.tool)
           if (part.state.status === "completed") {
-            const outputText = part.state.time.compacted ? "[Old tool result content cleared]" : part.state.output
+            const outputText = part.state.time.compacted
+              ? "[Old tool result content cleared]"
+              : toolObservation(part.tool, part.state.output, part.state.metadata)
             const attachments = part.state.time.compacted || options?.stripMedia ? [] : (part.state.attachments ?? [])
             const finalAttachments = routeAttachments({
               tool: part.tool,
@@ -1378,6 +1391,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
               attachments,
               allowNative: supportsResponsesToolContent(model, options?.languageProvider),
             })
+            const errorText = toolObservation(part.tool, part.state.error, part.state.metadata)
             const output = part.state.metadata?.interrupted === true ? part.state.metadata.output : undefined
             if (finalAttachments.length > 0 || typeof output === "string") {
               assistantMessage.parts.push({
@@ -1390,7 +1404,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 output:
                   finalAttachments.length > 0
                     ? {
-                        text: `Tool failed: ${part.state.error}${typeof output === "string" ? `\n${output}` : ""}`,
+                        text: `Tool failed: ${errorText}${typeof output === "string" ? `\n${output}` : ""}`,
                         attachments: finalAttachments,
                       }
                     : output,
@@ -1403,7 +1417,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 state: "output-error",
                 toolCallId: part.callID,
                 input: part.state.input,
-                errorText: part.state.error,
+                errorText,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
               })

@@ -809,7 +809,8 @@ export const BashTool = Tool.define(
       }
 
       let output = heuristic?.text ?? cleaned?.text ?? end.text
-      if (!output) output = "(no output)"
+      const emptyOutput = !output
+      if (emptyOutput) output = "(no output)"
 
       if (cut && file) {
         const suffix = tail(raw, bytes - Buffer.byteLength(first, "utf-8")).text
@@ -849,6 +850,7 @@ export const BashTool = Tool.define(
       const metadata = {
         output: last || preview(output),
         exit: code,
+        ...(emptyOutput ? { emptyOutput: true } : {}),
         description: input.description,
         truncated: cut,
         ...(cut && file ? { outputPath: file } : {}),
