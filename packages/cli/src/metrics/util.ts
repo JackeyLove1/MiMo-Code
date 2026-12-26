@@ -1,5 +1,5 @@
 export function bashExit(tool: string, metadata?: Record<string, unknown>) {
-  if (tool !== "bash" || typeof metadata?.exit !== "number") return
+  if ((tool !== "bash" && tool !== "wait") || typeof metadata?.exit !== "number") return
   return { bash_exit_code: metadata.exit, bash_timed_out: metadata.timedOut === true }
 }
 

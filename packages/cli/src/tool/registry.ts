@@ -3,6 +3,7 @@ import TASK_EXEC from "./task.exec.txt"
 import { Session } from "../session"
 import { QuestionTool } from "./question"
 import { BashTool } from "./bash"
+import { WaitTool } from "./wait"
 import { EditTool } from "./edit"
 import { MultiEditTool } from "./multiedit"
 import { GlobTool } from "./glob"
@@ -144,6 +145,7 @@ export const layer = Layer.effect(
     const webfetch = yield* WebFetchTool
     const websearch = yield* WebSearchTool
     const bash = yield* BashTool
+    const wait = yield* WaitTool
     const codesearch = yield* CodeSearchTool
     const globtool = yield* GlobTool
     const writetool = yield* WriteTool
@@ -226,6 +228,7 @@ export const layer = Layer.effect(
         const tool = yield* Effect.all({
           invalid: Tool.init(invalid),
           bash: Tool.init(bash),
+          wait: Tool.init(wait),
           read: Tool.init(read),
           readimage: Tool.init(readimage),
           readaudio: Tool.init(readaudio),
@@ -281,6 +284,7 @@ export const layer = Layer.effect(
             ...(Flag.MIMOCODE_ENABLE_HISTORY_TOOL ? [tool.history] : []),
             tool.task,
             tool.toolscript,
+            tool.wait,
             ...(Flag.MIMOCODE_EXPERIMENTAL_CRON ? [tool.cron] : []),
             ...(Flag.MIMOCODE_EXPERIMENTAL_WORKFLOW_TOOL ? [tool.workflow] : []),
           ],

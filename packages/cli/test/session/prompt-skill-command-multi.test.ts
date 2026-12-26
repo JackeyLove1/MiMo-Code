@@ -116,7 +116,7 @@ describe("skill command with additional mentions", () => {
             typeof tool.function === "object" && tool.function && "name" in tool.function
               ? String(tool.function.name)
               : "",
-          )).toEqual(["exec"])
+          )).toEqual(["exec", "wait"])
         }),
         { git: true, config: providerCfg },
       ),

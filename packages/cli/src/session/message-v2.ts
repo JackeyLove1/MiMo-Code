@@ -1095,7 +1095,7 @@ export async function hydrateMedia(input: WithParts[], stripMedia?: boolean): Pr
 
 // Format only the model observation. Keep the stored output and CLI events intact.
 function toolObservation(tool: string, text: string, metadata?: Record<string, unknown>) {
-  if (tool !== "bash" || typeof metadata?.exit !== "number") return text
+  if ((tool !== "bash" && tool !== "wait") || typeof metadata?.exit !== "number") return text
   const body = metadata.emptyOutput === true && text === "(no output)" ? "" : text
   const timeout =
     metadata.timedOut === true && typeof metadata.timeoutMs === "number"

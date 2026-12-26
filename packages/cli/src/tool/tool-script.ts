@@ -39,7 +39,8 @@ const EXEC_COMMAND_DEFAULT_MAX_OUTPUT_TOKENS = 10_000
 
 const ExecCommandParameters = z.strictObject({
   cmd: z.string().min(1),
-  yield_time_ms: z.number().int().positive().optional(),
+  yield_time_ms: z.number().int().min(0).max(7_200_000).optional(),
+  timeout: z.number().int().positive().max(7_200_000).optional(),
   max_output_tokens: z.number().int().positive().optional(),
 })
 
@@ -84,7 +85,8 @@ function execCommandArgs(args: unknown) {
   const input = ExecCommandParameters.parse(repaired)
   return {
     command: input.cmd,
-    timeout: input.yield_time_ms ?? EXEC_COMMAND_DEFAULT_YIELD_TIME_MS,
+    yield_time_ms: input.yield_time_ms ?? EXEC_COMMAND_DEFAULT_YIELD_TIME_MS,
+    ...(input.timeout != null ? { timeout: input.timeout } : {}),
     max_output_tokens: input.max_output_tokens ?? EXEC_COMMAND_DEFAULT_MAX_OUTPUT_TOKENS,
   }
 }

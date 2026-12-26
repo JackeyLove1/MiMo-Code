@@ -601,10 +601,11 @@ return r.output;`,
   })
 
   test("exec_command maps to bash while direct bash remains backward compatible", async () => {
-    const seen: Array<{ command: string; timeout: number; max_output_tokens?: number }> = []
+    const seen: Array<{ command: string; timeout?: number; yield_time_ms?: number; max_output_tokens?: number }> = []
     const parameters = z.strictObject({
       command: z.string(),
-      timeout: z.number(),
+      timeout: z.number().optional(),
+      yield_time_ms: z.number().optional(),
       max_output_tokens: z.number().optional(),
     })
     const bash: Tool.Def<typeof parameters> = {
@@ -615,6 +616,7 @@ return r.output;`,
         seen.push({
           command: args.command,
           timeout: args.timeout,
+          yield_time_ms: args.yield_time_ms,
           max_output_tokens: args.max_output_tokens,
         })
         return Effect.succeed({ title: args.command, output: `ran:${args.command}`, metadata: {} })
@@ -623,7 +625,7 @@ return r.output;`,
     const result = await runToolScript(
       `return await Promise.all([
         tools.bash({ command: "direct", timeout: 25000 }),
-        tools.exec_command({ cmd: "alias", yield_time_ms: 15000, max_output_tokens: 25000 }),
+        tools.exec_command({ cmd: "alias", timeout: 42000, yield_time_ms: 15000, max_output_tokens: 25000 }),
       ])`,
       [bash],
     )
@@ -632,15 +634,15 @@ return r.output;`,
     expect(result.output).toContain("ran:direct")
     expect(result.output).toContain("ran:alias")
     expect(seen).toEqual(expect.arrayContaining([
-      { command: "direct", timeout: 25000, max_output_tokens: undefined },
-      { command: "alias", timeout: 15000, max_output_tokens: 25000 },
+      { command: "direct", timeout: 25000, yield_time_ms: undefined, max_output_tokens: undefined },
+      { command: "alias", timeout: 42000, yield_time_ms: 15000, max_output_tokens: 25000 },
     ]))
   })
 
   test("exec_command defaults yield_time_ms and max_output_tokens to 10000", async () => {
     const parameters = z.strictObject({
       command: z.string(),
-      timeout: z.number(),
+      yield_time_ms: z.number(),
       max_output_tokens: z.number(),
     })
     const bash: Tool.Def<typeof parameters> = {
@@ -650,7 +652,7 @@ return r.output;`,
       execute: (args) =>
         Effect.succeed({
           title: args.command,
-          output: `${args.timeout}:${args.max_output_tokens}`,
+          output: `${args.yield_time_ms}:${args.max_output_tokens}`,
           metadata: {},
         }),
     }
@@ -661,10 +663,10 @@ return r.output;`,
   })
 
   test("exec_command repairs unambiguous parameter spelling mistakes", async () => {
-    const seen: Array<{ max_output_tokens: number; timeout: number }> = []
+    const seen: Array<{ max_output_tokens: number; yield_time_ms: number }> = []
     const parameters = z.strictObject({
       command: z.string(),
-      timeout: z.number(),
+      yield_time_ms: z.number(),
       max_output_tokens: z.number(),
     })
     const bash: Tool.Def<typeof parameters> = {
@@ -672,7 +674,7 @@ return r.output;`,
       description: "fake bash",
       parameters,
       execute: (args) => {
-        seen.push({ max_output_tokens: args.max_output_tokens, timeout: args.timeout })
+        seen.push({ max_output_tokens: args.max_output_tokens, yield_time_ms: args.yield_time_ms })
         return Effect.succeed({ title: args.command, output: "ok", metadata: {} })
       },
     }
@@ -682,7 +684,7 @@ return r.output;`,
     )
 
     expect(result.metadata.status).toBe("completed")
-    expect(seen).toEqual([{ max_output_tokens: 321, timeout: 1234 }])
+    expect(seen).toEqual([{ max_output_tokens: 321, yield_time_ms: 1234 }])
   })
 
   test("lists exec_command instead of bash in the code-mode catalog", async () => {
@@ -1021,7 +1023,7 @@ describe("renderToolScriptDeclarations", () => {
     expect(text).toContain("yield_time_ms?: number")
     expect(text).toContain("max_output_tokens?: number")
     expect(text).not.toContain("command: string")
-    expect(text).not.toContain("timeout?: number")
+    expect(text).toContain("timeout?: number")
     expect(text).not.toContain("interactive?: boolean")
     const declaration = text.split("\n").find((line) => line.includes("exec_command(input:"))
     expect(declaration).not.toMatch(/description|workdir/)

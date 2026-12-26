@@ -52,7 +52,7 @@ describe("ToolRegistry.tools: toolset selection", () => {
     )
   }
 
-  it.live("advertises only exec in Codex mode while keeping hidden tools registered", () =>
+  it.live("advertises exec and wait in Codex mode while keeping hidden tools registered", () =>
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
         const reg = yield* ToolRegistry.Service
@@ -80,7 +80,7 @@ describe("ToolRegistry.tools: toolset selection", () => {
           "skill",
         ]
 
-        expect(ids).toEqual(["exec"])
+        expect(ids).toEqual(["exec", "wait"])
         expect(registered.map((tool) => tool.id)).toContain("webfetch")
         nested.forEach((id) => expect(ids).not.toContain(id))
 
@@ -134,7 +134,7 @@ describe("ToolRegistry.tools: toolset selection", () => {
         expect(normalDefault.map((tool) => tool.id)).not.toContain("exec")
         expect(responsesDefault.map((tool) => tool.id)).toContain("bash")
         expect(responsesDefault.map((tool) => tool.id)).not.toContain("exec")
-        expect(normalCodex.map((tool) => tool.id)).toEqual(["exec"])
+        expect(normalCodex.map((tool) => tool.id)).toEqual(["exec", "wait"])
         const gptDefault = yield* reg.tools({
           providerID: ProviderID.openai,
           modelID: ModelID.make("gpt-5.4"),
@@ -142,10 +142,10 @@ describe("ToolRegistry.tools: toolset selection", () => {
         })
         for (const tools of [normalDefault, responsesDefault, gptDefault]) {
           const bash = tools.find((tool) => tool.id === "bash")!
-          const timeout = Flag.MIMOCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS || 120_000
-          expect(bash.description).toBe(`Execute a command in a fresh ${Shell.name(Shell.acceptable())} shell on ${process.platform} (${process.arch}). Default timeout: ${timeout} ms.`)
+          const timeout = Flag.MIMOCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS || 600_000
+          expect(bash.description).toBe(`Execute a command in a fresh ${Shell.name(Shell.acceptable())} shell on ${process.platform} (${process.arch}). If wait is available, yield_time_ms (default 10000) limits the initial wait. Use wait with the returned session_id. timeout stops the command (default ${timeout} ms, max 7200000 ms).`)
           const schema = z.toJSONSchema(bash.parameters)
-          expect(Object.keys(schema.properties ?? {})).toEqual(["command", "timeout", "max_output_tokens"])
+          expect(Object.keys(schema.properties ?? {})).toEqual(["command", "timeout", "yield_time_ms", "max_output_tokens"])
           expect(schema.required).toEqual(["command"])
           expect(JSON.stringify(schema)).not.toContain('"description"')
         }
@@ -155,7 +155,7 @@ describe("ToolRegistry.tools: toolset selection", () => {
         }
         expect(gptDefault.map((tool) => tool.id)).toContain("bash")
         expect(gptDefault.map((tool) => tool.id)).not.toContain("exec")
-        expect(responsesCodex.map((tool) => tool.id)).toEqual(["exec"])
+        expect(responsesCodex.map((tool) => tool.id)).toEqual(["exec", "wait"])
       }),
     ),
   )

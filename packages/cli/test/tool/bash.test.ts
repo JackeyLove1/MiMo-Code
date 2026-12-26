@@ -6,6 +6,8 @@ import os from "os"
 import path from "path"
 import { ToolResultError } from "../../src/tool/result-error"
 import { Flag } from "../../src/flag/flag"
+import { WaitTool } from "../../src/tool/wait"
+import * as BashSession from "../../src/tool/bash-session"
 import { Shell } from "../../src/shell/shell"
 import { BashTool, DEFAULT_MAX_OUTPUT_TOKENS } from "../../src/tool/bash"
 import { Instance } from "../../src/project/instance"
@@ -179,10 +181,10 @@ describe("tool.bash", () => {
       directory: projectRoot,
       fn: async () => {
         const bash = await initBash()
-        const timeout = Flag.MIMOCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS || 120_000
-        expect(bash.description).toBe(`Execute a command in a fresh ${sh()} shell on ${process.platform} (${process.arch}). Default timeout: ${timeout} ms.`)
+        const timeout = Flag.MIMOCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS || 600_000
+        expect(bash.description).toBe(`Execute a command in a fresh ${sh()} shell on ${process.platform} (${process.arch}). If wait is available, yield_time_ms (default 10000) limits the initial wait. Use wait with the returned session_id. timeout stops the command (default ${timeout} ms, max 7200000 ms).`)
         const schema = z.toJSONSchema(bash.parameters)
-        expect(Object.keys(schema.properties ?? {})).toEqual(["command", "timeout", "max_output_tokens"])
+        expect(Object.keys(schema.properties ?? {})).toEqual(["command", "timeout", "yield_time_ms", "max_output_tokens"])
         expect(schema.required).toEqual(["command"])
         expect(schema.additionalProperties).toBe(false)
         expect(JSON.stringify(schema)).not.toContain('"description"')
@@ -1737,4 +1739,98 @@ describe("tool.bash truncation", () => {
       },
     })
   })
+})
+
+describe.skipIf(process.platform === "win32")("Bash + wait", () => {
+  async function withJobs(fn: (tools: {
+    bash: Awaited<ReturnType<typeof initBash>>
+    wait: Awaited<ReturnType<typeof initWait>>
+  }) => Promise<void>) {
+    await using tmp = await tmpdir()
+    await Instance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        try {
+          await fn({ bash: await initBash(), wait: await initWait() })
+        } finally {
+          await Effect.runPromise(BashSession.cancel(ctx.sessionID))
+        }
+      },
+    })
+  }
+
+  function initWait() {
+    return runtime.runPromise(WaitTool.pipe(Effect.flatMap((info) => info.init())))
+  }
+
+  test("lists running and finished sessions, reads each chunk once and preserves exit status", () =>
+    withJobs(async ({ bash, wait }) => {
+      const result = await Effect.runPromise(bash.execute({
+        command: "printf first; sleep 0.4; printf second; sleep 0.3; exit 7",
+        yield_time_ms: 100,
+      }, ctx))
+      const session_id = result.metadata.session_id!
+      expect(result.metadata.status).toBe("running")
+      expect(result.output).toContain(session_id)
+      const list = () => Effect.runPromise(wait.execute({}, ctx))
+      expect((await list()).metadata.sessions).toMatchObject([{ session_id, status: "running" }])
+      const chunks = [result.output]
+      for (let i = 0; i < 3 && !chunks.join("").includes("second"); i++) {
+        const next = await Effect.runPromise(wait.execute({ session_id, yield_time_ms: 2000 }, ctx))
+        chunks.push(next.output)
+      }
+      expect(chunks.join("").match(/first/g)).toHaveLength(1)
+      expect(chunks.join("").match(/second/g)).toHaveLength(1)
+      await Bun.sleep(450)
+      expect((await list()).metadata.sessions).toMatchObject([{ session_id, status: "completed", exit: 7 }])
+      const final = await Effect.runPromise(wait.execute({ session_id }, ctx))
+      expect(final.metadata).toMatchObject({ status: "completed", exit: 7 })
+      expect(final.output).not.toContain("second")
+      expect((await list()).metadata.sessions).toEqual([])
+      await expect(Effect.runPromise(wait.execute({ session_id }, ctx))).rejects.toThrow("Unknown")
+    }))
+
+  test("isolates actors and sessions and terminates only the selected process", () =>
+    withJobs(async ({ bash, wait }) => {
+      const run = () => Effect.runPromise(bash.execute({ command: "sleep 30", yield_time_ms: 10 }, ctx))
+      const session_id = (await run()).metadata.session_id!
+      const other = (await run()).metadata.session_id!
+      for (const owner of [{ ...ctx, actorID: "other" }, { ...ctx, sessionID: SessionID.make("ses_other") }]) {
+        expect((await Effect.runPromise(wait.execute({}, owner))).output).toBe("[]")
+        await expect(Effect.runPromise(wait.execute({ session_id, terminate: true }, owner))).rejects.toThrow("Unknown")
+      }
+      await expect(Effect.runPromise(wait.execute({ terminate: true }, ctx))).rejects.toThrow("session_id")
+      const stopped = await Effect.runPromise(wait.execute({ session_id, terminate: true }, ctx))
+      expect(stopped.metadata).toMatchObject({ status: "terminated", exit: 143 })
+      expect((await Effect.runPromise(wait.execute({ session_id: other, yield_time_ms: 0 }, ctx))).metadata.status).toBe("running")
+      await Effect.runPromise(BashSession.cancel(ctx.sessionID))
+      expect((await Effect.runPromise(wait.execute({}, ctx))).output).toBe("[]")
+    }))
+
+  test("counts timeout across polls and keeps the full output archive", () =>
+    withJobs(async ({ bash, wait }) => {
+      const result = await Effect.runPromise(bash.execute({
+        command: "printf abcdefghijklmnopqrstuvwxyz; sleep 30",
+        timeout: 400,
+        yield_time_ms: 100,
+        max_output_tokens: 3,
+      }, ctx))
+      const session_id = result.metadata.session_id!
+      await Bun.sleep(550)
+      expect((await Effect.runPromise(wait.execute({}, ctx))).metadata.sessions).toMatchObject([
+        { session_id, status: "timed_out", exit: 124 },
+      ])
+      const final = Effect.runPromise(wait.execute({ session_id }, ctx))
+      await expect(final).rejects.toMatchObject({ toolResultMetadata: { exit: 124, timedOut: true, timeoutMs: 400 } })
+      expect(await fs.readFile(result.metadata.outputPath!, "utf8")).toBe("abcdefghijklmnopqrstuvwxyz")
+    }))
+
+  test("keeps synchronous execution when wait is unavailable", () =>
+    withJobs(async ({ bash }) => {
+      const result = await Effect.runPromise(bash.execute({ command: "sleep 0.1; echo done", yield_time_ms: 0 }, {
+        ...ctx, extra: { bashWait: false },
+      }))
+      expect(result.metadata.exit).toBe(0)
+      expect(result.metadata.session_id).toBeUndefined()
+    }))
 })

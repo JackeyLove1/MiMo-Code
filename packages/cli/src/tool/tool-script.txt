@@ -9,7 +9,7 @@ const results = await Promise.all(urls.map((url) => tools.webfetch({ url, format
 return results.map((result) => result.output)
 ```
 
-Use `exec` for every tool declared below, including one small call. JavaScript can also batch multiple independent calls, programmatically transform their results, or keep large intermediate outputs out of the conversation. Run independent calls with `Promise.all` or `Promise.allSettled`, but keep dependent operations sequential.
+Use `exec` for the tools declared below. You can also call `wait` directly. JavaScript can also batch multiple independent calls, programmatically transform their results, or keep large intermediate outputs out of the conversation. Run independent calls with `Promise.all` or `Promise.allSettled`, but keep dependent operations sequential.
 
 MCP tools inside `exec` are called through the same global `tools` object as built-in tools. MCP catalog names are opaque: they may use underscores, hyphens, or a server-specific prefix, and are not guaranteed to start with `mcp__`. Use the exact `name` from `ALL_TOOLS` and bracket notation:
 
@@ -38,7 +38,7 @@ The script environment provides JavaScript built-ins plus `tools`, `files`, and 
 
 - Call built-in tools, and other tool IDs that are valid JavaScript identifiers, with `await tools.name(input)`.
 - Search `ALL_TOOLS` names and descriptions for the capability you need, then call the exact catalog name with `await tools[name](input)`; the same permission checks as direct calls apply. Do not infer availability or MCP status from a name prefix.
-- Use `await tools.exec_command({ cmd, yield_time_ms?, max_output_tokens? })` for shell commands. Both limits default to 10000. The command is terminated on timeout.
+- Use `await tools.exec_command({ cmd, yield_time_ms?, timeout?, max_output_tokens? })` for shell commands. If wait is available, yield_time_ms (default 10000) limits the initial wait. Call wait with the returned session_id. timeout limits total runtime in milliseconds. max_output_tokens defaults to 10000.
 - MCP results carry parsed `structuredContent` in the `structured` field when the server provides it.
 - Use `Promise.all` or `Promise.allSettled` only for independent calls; at most 8 run concurrently.
 - Return a small JSON-serializable aggregate. Circular values, BigInt, and throwing getters fail execution.

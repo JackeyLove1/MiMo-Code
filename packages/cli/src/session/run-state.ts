@@ -1,3 +1,4 @@
+import * as BashSession from "@/tool/bash-session"
 import { EffectLogger, InstanceState } from "@/effect"
 import { Instance } from "@/project/instance"
 import { Runner } from "@/effect"
@@ -225,6 +226,7 @@ export const layer = Layer.effect(
     const cancel = Effect.fn("SessionRunState.cancel")(function* (sessionID: SessionID) {
       const data = yield* InstanceState.get(state)
       data.cancellations.set(sessionID, (data.cancellations.get(sessionID) ?? 0) + 1)
+      yield* BashSession.cancel(sessionID)
       const byAgent = data.runners.get(sessionID)
       if (!byAgent || byAgent.size === 0) {
         yield* status.set(sessionID, { type: "idle" })
@@ -261,6 +263,7 @@ export const layer = Layer.effect(
         data.actorCancellations.set(sessionID, cancellations)
       }
       cancellations.set(agentID, (cancellations.get(agentID) ?? 0) + 1)
+      yield* BashSession.cancel(sessionID, agentID)
       const existing = data.runners.get(sessionID)?.get(agentID)
       if (!existing || !existing.busy) return
       yield* existing.cancel

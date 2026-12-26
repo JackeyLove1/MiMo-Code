@@ -2,8 +2,10 @@ import z from "zod"
 import { childProcessEnv } from "@/util/child-process-env"
 import os from "os"
 import { ProcessSignalError } from "@/effect/cross-spawn-spawner"
-import { createWriteStream, existsSync, realpathSync } from "node:fs"
+import { existsSync, realpathSync } from "node:fs"
+import { appendFile } from "node:fs/promises"
 import * as Tool from "./tool"
+import * as BashSession from "./bash-session"
 import path from "path"
 import DESCRIPTION from "./bash.txt"
 import { Log } from "../util"
@@ -31,7 +33,7 @@ import * as BashTokenEfficientHeuristic from "./bash_token_efficient_heuristic"
 
 const MAX_METADATA_LENGTH = 30_000
 export const DEFAULT_MAX_OUTPUT_TOKENS = 30_000
-const DEFAULT_TIMEOUT = Flag.MIMOCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS || 2 * 60 * 1000
+const DEFAULT_TIMEOUT = Math.min(Flag.MIMOCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS || 600_000, 7_200_000)
 const PS = new Set(["powershell", "pwsh"])
 // Delete targets under the OS temp dir are exempt from the forced-ask
 // confirmation: scratch space is where an agent legitimately churns files, and
@@ -128,7 +130,8 @@ const GIT_DESTRUCTIVE = new Map<string, Set<string>>([
 
 const Parameters = z.strictObject({
   command: z.string().min(1),
-  timeout: z.number().int().positive().optional(),
+  timeout: z.number().int().positive().max(7_200_000).optional(),
+  yield_time_ms: z.number().int().min(0).max(7_200_000).optional(),
   max_output_tokens: z.number().int().positive().optional(),
 })
 
@@ -703,6 +706,7 @@ export const BashTool = Tool.define(
         description: string
       },
       ctx: Tool.Context,
+      session: BashSession.Session,
     ) {
       const bytes = input.maxOutputTokens * 4
       const keep = bytes * 2
@@ -713,12 +717,40 @@ export const BashTool = Tool.define(
       let used = 0
       let total = 0
       let file = ""
-      let sink: ReturnType<typeof createWriteStream> | undefined
       let cut = false
       let expired = false
       let aborted = false
       let signal: NodeJS.Signals | undefined
 
+      const progress = () => {
+        session.notify()
+        if (!session.foreground) return Effect.void
+        return ctx.metadata({ metadata: { output: last, description: input.description } })
+      }
+      session.drain = () => {
+        const raw = list.map((item) => item.text).join("")
+        const suffix = tail(raw, bytes)
+        const truncated = suffix.cut || total > bytes
+        const output = truncated
+          ? "Warning: truncated output\n\n" + suffix.text + (file ? "\n\nFull output saved to: " + file : "")
+          : raw
+        list.length = 0
+        used = 0
+        total = 0
+        first = ""
+        last = ""
+        cut = false
+        return {
+          output,
+          metadata: {
+            description: input.description,
+            exit: null,
+            output: preview(output),
+            truncated,
+            ...(file ? { outputPath: file } : {}),
+          },
+        }
+      }
       yield* ctx.metadata({
         metadata: {
           output: "",
@@ -733,97 +765,80 @@ export const BashTool = Tool.define(
 
           const output = yield* Effect.forkScoped(
             Stream.runForEach(Stream.decodeText(handle.all), (chunk) => {
-              const size = Buffer.byteLength(chunk, "utf-8")
-              total += size
-              if (Buffer.byteLength(first, "utf-8") < Math.floor(bytes / 2)) {
-                first = headBytes(first + chunk, Math.floor(bytes / 2))
-              }
-              list.push({ text: chunk, size })
-              used += size
-              while (used > keep && list.length > 1) {
-                const item = list.shift()
-                if (!item) break
-                used -= item.size
-                cut = true
-              }
-
-              last = preview(last + chunk)
-
-              if (file) {
-                sink?.write(chunk)
-              } else {
-                full += chunk
-                if (Buffer.byteLength(full, "utf-8") > bytes) {
-                  return trunc.write(full).pipe(
-                    Effect.andThen((next) =>
-                      Effect.sync(() => {
-                        file = next
-                        cut = true
-                        sink = createWriteStream(next, { flags: "a" })
-                        full = ""
-                      }),
-                    ),
-                    Effect.andThen(
-                      ctx.metadata({
-                        metadata: {
-                          output: last,
-                          description: input.description,
-                        },
-                      }),
-                    ),
-                  )
+              // A concurrent wait may drain while the archive is being written.
+              // Publish the chunk and advance its cursor only after the write.
+              return Effect.gen(function* () {
+                if (file) {
+                  yield* Effect.promise(() => appendFile(file, chunk))
+                } else {
+                  full += chunk
+                  if (Buffer.byteLength(full, "utf-8") > bytes) {
+                    const next = yield* trunc.write(full)
+                    file = next
+                    full = ""
+                  }
                 }
-              }
+                const size = Buffer.byteLength(chunk, "utf-8")
+                if (total < Math.floor(bytes / 2)) {
+                  first = headBytes(first + chunk, Math.floor(bytes / 2))
+                }
+                total += size
+                list.push({ text: chunk, size })
+                used += size
+                while (used > keep && list.length > 1) {
+                  const item = list.shift()
+                  if (!item) break
+                  used -= item.size
+                  cut = true
+                }
 
-              return ctx.metadata({
-                metadata: {
-                  output: last,
-                  description: input.description,
-                },
-              })
+                last = preview(last + chunk)
+              }).pipe(Effect.uninterruptible, Effect.andThen(progress))
             }),
           )
 
           const abort = Effect.callback<void>((resume) => {
-            if (ctx.abort.aborted) return resume(Effect.void)
+            if (session.signal.aborted) return resume(Effect.void)
             const handler = () => resume(Effect.void)
-            ctx.abort.addEventListener("abort", handler, { once: true })
-            return Effect.sync(() => ctx.abort.removeEventListener("abort", handler))
+            session.signal.addEventListener("abort", handler, { once: true })
+            return Effect.sync(() => session.signal.removeEventListener("abort", handler))
           })
 
-          const timeout = Effect.sleep(`${input.timeout + 100} millis`)
+          const timeout = Effect.sleep(input.timeout)
 
           // A failed exitCode must settle the race before the timeout can mask it.
+          const exited = handle.exitCode.pipe(
+            Effect.map((code) => ({ kind: "exit" as const, code })),
+            Effect.catch((error) => {
+              const cause = error.cause
+              if (!(cause instanceof ProcessSignalError)) return Effect.fail(error)
+              const number = os.constants.signals[cause.signal]
+              if (number == null) return Effect.fail(error)
+              return Effect.succeed({ kind: "signal" as const, code: 128 + number, signal: cause.signal })
+            }),
+          )
+          // A descendant can inherit stdout after the shell exits. Keep the
+          // timer and cancellation live until the output pipe has also closed.
           const exit = yield* Effect.raceAllFirst([
-            handle.exitCode.pipe(
-              Effect.map((code) => ({ kind: "exit" as const, code })),
-              Effect.catch((error) => {
-                const cause = error.cause
-                if (!(cause instanceof ProcessSignalError)) return Effect.fail(error)
-                const number = os.constants.signals[cause.signal]
-                if (number == null) return Effect.fail(error)
-                return Effect.succeed({ kind: "signal" as const, code: 128 + number, signal: cause.signal })
-              }),
-            ),
-            abort.pipe(Effect.map(() => ({ kind: "abort" as const, code: null }))),
-            timeout.pipe(Effect.map(() => ({ kind: "timeout" as const, code: null }))),
+            exited.pipe(Effect.tap(() => Fiber.join(output))),
+            abort.pipe(Effect.as({ kind: "abort" as const })),
+            timeout.pipe(Effect.as({ kind: "timeout" as const })),
           ])
-
-          if (exit.kind === "abort") {
-            aborted = true
+          if (exit.kind === "abort" || exit.kind === "timeout") {
+            aborted = exit.kind === "abort"
+            expired = exit.kind === "timeout"
             yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.orDie)
+            if (!session.terminating) return null
+            const stopped = yield* exited
+            if (stopped.kind === "signal") signal = stopped.signal
+            return stopped.code
           }
-          if (exit.kind === "timeout") {
-            expired = true
-            yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.orDie)
-          }
-
           if (exit.kind === "signal") signal = exit.signal
-          if (exit.kind === "exit" || exit.kind === "signal") yield* Fiber.join(output)
           return exit.code
         }),
       ).pipe(Effect.orDie)
 
+      session.finishing = true
       const meta: string[] = []
       if (expired) {
         meta.push(
@@ -831,7 +846,7 @@ export const BashTool = Tool.define(
         )
       }
       if (signal) meta.push(`Command terminated by signal ${signal}`)
-      if (aborted) meta.push("User aborted the command")
+      if (aborted) meta.push(session.terminating ? "Command terminated by wait" : "User aborted the command")
       const raw = list.map((item) => item.text).join("")
       const end = tail(raw, bytes)
       if (end.cut) cut = true
@@ -901,26 +916,17 @@ export const BashTool = Tool.define(
         command: input.command,
         output,
       })
-      if (cut && file) output += `\n\nFull output saved to: ${file}`
-      if (sink) {
-        const stream = sink
-        yield* Effect.promise(
-          () =>
-            new Promise<void>((resolve) => {
-              stream.end(() => resolve())
-              stream.on("error", () => resolve())
-            }),
-        )
-      }
+      if (file) output += `\n\nFull output saved to: ${file}`
 
       const metadata = {
         output: last || preview(output),
         exit: code,
+        ...(aborted && session.terminating ? { status: "terminated" as const } : {}),
         ...(signal ? { signal } : {}),
         ...(emptyOutput ? { emptyOutput: true } : {}),
         description: input.description,
         truncated: cut,
-        ...(cut && file ? { outputPath: file } : {}),
+        ...(file ? { outputPath: file } : {}),
       }
       if (expired) {
         // Use the timeout utility's status only when our timer won the race.
@@ -977,20 +983,21 @@ export const BashTool = Tool.define(
                 yield* ask(ctx, scan)
               }
 
-              return yield* run(
-                {
-                  shell,
-                  name,
-                  command: params.command,
-                  root,
-                  cwd,
-                  env: yield* shellEnv(ctx, cwd),
-                  timeout,
-                  maxOutputTokens: params.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
-                  description: params.command.split("\n", 1)[0].slice(0, 80),
-                },
-                ctx,
-              )
+              const env = yield* shellEnv(ctx, cwd)
+              const ms = ctx.extra?.bashWait === false ? undefined : params.yield_time_ms ?? 10_000
+              const description = params.command.split("\n", 1)[0].slice(0, 80)
+              const input = {
+                shell,
+                name,
+                command: params.command,
+                root,
+                cwd,
+                env,
+                timeout,
+                maxOutputTokens: params.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+                description,
+              }
+              return yield* BashSession.start(ctx, description, ms, (session) => run(input, ctx, session))
             }),
         }
       })

@@ -1,3 +1,4 @@
+import * as BashSession from "@/tool/bash-session"
 import { Slug } from "@mimo-ai/shared/util/slug"
 import path from "path"
 import { BusEvent } from "@/bus/bus-event"
@@ -828,6 +829,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
     const removeUnlocked: Interface["remove"] = Effect.fnUntraced(function* (sessionID: SessionID) {
       try {
         const session = yield* get(sessionID)
+        yield* BashSession.cancel(sessionID)
         const kids = yield* children(sessionID)
         for (const child of kids) {
           yield* remove(child.id)

@@ -1746,7 +1746,7 @@ it.live("locks system and harness to the first user query", () =>
           .filter((message) => JSON.stringify(message.content).includes("first system prompt"))
           .map((message) => message.role),
       ).toEqual(["system"])
-      expect((input.tools as Array<Record<string, unknown>>).map(wireToolName)).toEqual(["exec"])
+      expect((input.tools as Array<Record<string, unknown>>).map(wireToolName)).toEqual(["exec", "wait"])
 
       yield* prompt.prompt({
         sessionID: chat.id,
@@ -2084,7 +2084,7 @@ it.live("uses the frozen system and appends the compaction prompt to the existin
       expect(serialized).not.toContain("first query")
       expect(serialized).not.toContain("second query kept verbatim")
       expect(serialized).not.toContain("third query kept verbatim")
-      expect((request.tools as Array<Record<string, unknown>>).map(wireToolName)).toEqual(["exec"])
+      expect((request.tools as Array<Record<string, unknown>>).map(wireToolName)).toEqual(["exec", "wait"])
       expect((yield* sessions.get(chat.id)).prompt).toEqual({
         system: marker,
         systemMode: "replace-agent",
@@ -3653,7 +3653,7 @@ mcpIt.live("exec can call a catalogued MCP tool without loading its outer schema
       expect(tool?.state.output).toContain('"windowID": 42')
 
       const tools = (yield* llm.inputs)[0].tools as Array<Record<string, unknown>>
-      expect(tools.map(wireToolName)).toEqual(["exec"])
+      expect(tools.map(wireToolName)).toEqual(["exec", "wait"])
       expect(JSON.stringify(tools)).not.toContain("private_window_id")
     }),
     { git: true, config: providerCfg },
@@ -3819,7 +3819,7 @@ mcpIt.live("exec exposes only MCP tools allowed by the configured agent", () =>
 )
 
 mcpIt.live(
-  "exposes only exec in Codex mode without leaking MCP schemas",
+  "exposes exec and wait in Codex mode without leaking MCP schemas",
   () =>
     provideTmpdirServer(
       Effect.fnUntraced(function* ({ llm }) {
@@ -3839,7 +3839,7 @@ mcpIt.live(
         yield* prompt.loop({ sessionID: session.id })
 
         const tools = (yield* llm.inputs)[0].tools as Array<Record<string, unknown>>
-        expect(tools.map(wireToolName)).toEqual(["exec"])
+        expect(tools.map(wireToolName)).toEqual(["exec", "wait"])
         expect(JSON.stringify(tools)).not.toContain("private_window_id")
         expect(JSON.stringify(tools)).not.toContain("Secret nested MCP error selector")
       }),
@@ -5178,6 +5178,58 @@ lifecycleMcpIt.live(
     ),
   5_000,
 )
+
+for (const mode of ["bash", "exec"]) {
+  it.live(`wait collects a background ${mode} result across model turns`, () =>
+    provideTmpdirServer(
+      ({ llm }) =>
+        Effect.gen(function* () {
+          const prompt = yield* SessionPrompt.Service
+          const sessions = yield* Session.Service
+          const session = yield* sessions.create({
+            title: "Shell sessions",
+            permission: [{ permission: "*", pattern: "*", action: "allow" }],
+          })
+          const user = () =>
+            prompt.prompt({
+              sessionID: session.id,
+              agent: "build",
+              harness: mode === "exec" ? "codex" : undefined,
+              noReply: true,
+              parts: [{ type: "text", text: "check the command" }],
+            })
+          yield* user()
+          const command = "sleep 0.2; echo shell-result; exit 7"
+          if (mode === "exec") {
+            yield* llm.tool("exec", {
+              code: `return await tools.exec_command({ cmd: "${command}", yield_time_ms: 1 })`,
+            })
+          } else {
+            yield* llm.tool("bash", { command, yield_time_ms: 1 })
+          }
+          yield* llm.tool("wait", {})
+          yield* llm.text("started")
+          yield* prompt.loop({ sessionID: session.id })
+          const parts = (yield* MessageV2.filterCompactedEffect(session.id)).flatMap((msg) => msg.parts)
+          const listed = parts.find(
+            (p): p is CompletedToolPart => p.type === "tool" && p.tool === "wait" && p.state.status === "completed",
+          )
+          const id = listed?.state.metadata.sessions[0].session_id
+          expect(typeof id).toBe("string")
+          yield* Effect.sleep(350)
+          yield* user()
+          yield* llm.tool("wait", { session_id: id })
+          yield* llm.text("checked")
+          yield* prompt.loop({ sessionID: session.id })
+          const inputs = yield* llm.inputs
+          const replay = JSON.stringify(inputs.at(-1)?.messages)
+          expect(replay).toContain("shell-result")
+          expect(replay).toContain("Tool metadata: {'returncode': 7}")
+        }),
+      { git: true, config: providerCfg },
+    ),
+  )
+}
 
 it.live("glob tool keeps instance context during prompt runs", () =>
   provideTmpdirServer(

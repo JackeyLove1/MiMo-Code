@@ -1,1 +1,1 @@
-Execute a command in a fresh ${shell} shell on ${platform} (${arch}). Default timeout: ${timeout} ms.
+Execute a command in a fresh ${shell} shell on ${platform} (${arch}). If wait is available, yield_time_ms (default 10000) limits the initial wait. Use wait with the returned session_id. timeout stops the command (default ${timeout} ms, max 7200000 ms).

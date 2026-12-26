@@ -28,7 +28,7 @@ export const toolScriptRegistry: {
 
 // Codex keeps one compact advertised surface while the runtime still registers
 // every authorized tool for compatibility with direct calls emitted by the
-// model. `wait` is reserved for the standalone tool once it is available.
+// model. The model can poll a shell session without starting another script.
 export const GPT_TOP_LEVEL_TOOLS = new Set(["exec", "wait"])
 
 // Recursive orchestration and internal sentinel tools stay outside scripts.

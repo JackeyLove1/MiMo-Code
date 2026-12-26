@@ -297,11 +297,13 @@ function basePart(messageID: string, id: string) {
 }
 
 describe("session.message-v2.toModelMessage", () => {
-  test("only Bash observations with a known exit code get a metadata footer, once per replay", async () => {
+  test("only Bash and wait observations with a known exit code get a metadata footer, once per replay", async () => {
     const clipped = "Warning: truncated output\n\nFull output saved to: /tmp/example"
     const cases = [
       { tool: "bash", output: clipped, metadata: { exit: 7, truncated: true }, expected: clipped + "\n\nTool metadata: {'returncode': 7}" },
       { tool: "bash", output: "(no output)", metadata: { exit: 0 }, expected: "(no output)\n\nTool metadata: {'returncode': 0}" },
+      { tool: "wait", output: "done", metadata: { exit: 7 }, expected: "done\n\nTool metadata: {'returncode': 7}" },
+      { tool: "wait", output: "running", metadata: { exit: null }, expected: "running" },
       { tool: "bash", output: "partial", metadata: { exit: null }, expected: "partial" },
       { tool: "read", output: "text", metadata: { exit: 1 }, expected: "text" },
     ]

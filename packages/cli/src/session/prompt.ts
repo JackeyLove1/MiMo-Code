@@ -1815,6 +1815,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         return new Set(actor.tools)
       })
       const whitelist = yield* whitelistFor()
+      const allowWait =
+        input.tools?.wait !== false &&
+        (!whitelist || whitelist.has("wait")) &&
+        !Permission.disabled(["wait"], Agent.runtimePermission(input.agent, input.session.permission)).has("wait")
       const useGPTTools = usesCodexMode(input.harness)
       const execAllowedByWhitelist =
         useGPTTools &&
@@ -1862,6 +1866,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         extra: {
           model: input.model,
           harness: input.harness,
+          bashWait: allowWait && !!tools.wait,
           bypassAgentCheck: input.mentionedAgents.length > 0,
           promptOps,
           ...(whitelist ? { toolWhitelist: [...whitelist] } : {}),
@@ -2006,7 +2011,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 )
                 // These tools report failures as structured results rather than throwing.
                 const commandFailed =
-                  item.id === "bash" && typeof output.metadata.exit === "number" && output.metadata.exit !== 0
+                  (item.id === "bash" || item.id === "wait") && typeof output.metadata.exit === "number" && output.metadata.exit !== 0
                 if (commandFailed) gate.fail(gateTool)
                 if (item.id === "workflow" && args.operation === "run" && output.metadata.status === "failed") {
                   gate.fail(gateTool)
